@@ -358,3 +358,48 @@ async def test_optional_account_failure_does_not_trigger_notification(monkeypatc
 
 	assert exc_info.value.code == 0
 	assert push_message.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_github_oauth_retries_after_waf_challenge():
+	"""命中阿里云 WAF 时，应刷新 WAF cookies 后重试 state"""
+	service = CheckinService()
+	account = {
+		'site': 'agentrouter',
+		'auth': 'github',
+		'github_session': 'mock_github_session',
+		'api_user': '4895',
+	}
+	site_client = FakeClient([
+		FakeResponse(200, {'success': True, 'data': {'github_client_id': 'mock_client_id'}}),
+		# 第一次 state：WAF 挑战页
+		FakeResponse(200, text='<html><meta name="aliyun_waf_aa" content="x"></html>'),
+		# 重试 state：成功
+		FakeResponse(200, {'success': True, 'data': 'mock_state'}),
+		# OAuth 回调
+		FakeResponse(200, {'success': True, 'data': {'id': 4895, 'checked_in': True}}),
+		# /api/user/self
+		FakeResponse(200, {'success': True, 'data': {'id': 4895, 'quota': 112500000, 'used_quota': 0}}),
+		# /api/log/self
+		FakeResponse(200, {'success': True, 'data': {'items': [{'created_at': _today_timestamp()}]}}),
+	])
+	github_client = FakeClient([
+		FakeResponse(
+			302,
+			headers={'location': 'https://agentrouter.org/oauth/github?code=mock_code&state=mock_state'},
+		),
+	])
+
+	with (
+		patch('core.checkin_service.httpx.AsyncClient', side_effect=[site_client, github_client]),
+		patch.object(
+			service,
+			'_get_agentrouter_waf_cookies',
+			new=AsyncMock(return_value={'acw_tc': 'mock', 'acw_sc__v2': 'mock'}),
+		) as waf_mock,
+	):
+		success, user_info = await service.check_in_account(account, 0)
+
+	assert success is True
+	assert user_info is not None
+	assert waf_mock.await_count == 1

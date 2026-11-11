@@ -469,6 +469,25 @@ class CheckinService:
 		)
 		state_data = self._safe_json(state_response)
 		state = str((state_data or {}).get('data') or '')
+
+		# GitHub Actions 等 IP 会命中阿里云 WAF，返回 200 但内容不是 JSON。
+		# 用无头浏览器拿一次 WAF cookies 后重试。
+		if state_response.status_code != 200 or not state:
+			detail = str((state_data or {}).get('message') or state_response.text[:120]).strip()
+			logger.warning(f'OAuth state 获取失败，尝试刷新 WAF cookies：{detail}', account_name)
+
+			waf_cookies = await self._get_agentrouter_waf_cookies(account_name)
+			if waf_cookies:
+				for name, value in waf_cookies.items():
+					client.cookies.set(name, value, domain='ps.air-outer.com')
+				state_response = await client.get(
+					self.Config.AgentRouter.OAUTH_STATE,
+					params={'mode': 'login'},
+					headers=headers,
+				)
+				state_data = self._safe_json(state_response)
+				state = str((state_data or {}).get('data') or '')
+
 		if state_response.status_code != 200 or not state:
 			detail = str((state_data or {}).get('message') or state_response.text[:120]).strip()
 			return None, f'获取 OAuth state 失败（HTTP {state_response.status_code}）：{detail}'
@@ -798,6 +817,83 @@ class CheckinService:
 
 		code = codes[0].strip()
 		return code or None
+
+	async def _get_agentrouter_waf_cookies(self, account_name: str) -> dict[str, str] | None:
+		"""
+		使用 Playwright 获取 AgentRouter 的阿里云 WAF cookies
+
+		GitHub Actions 等机房 IP 直连时会命中阿里云盾，必须让真实浏览器执行
+		挑战脚本并拿到 acw_tc / acw_sc__v2 / cdn_sec_tc 等 cookie 后再请求 API。
+		"""
+		logger.processing('正在启动浏览器获取 AgentRouter WAF cookies...', account_name)
+
+		browser = None
+		context = None
+
+		try:
+			async with async_playwright() as p:
+				is_ci = any(
+					os.getenv(env) == 'true'
+					for env in (self.Config.Env.CI, self.Config.Env.GITHUB_ACTIONS)
+				)  # fmt: skip
+
+				browser = await p.chromium.launch(
+					headless=is_ci,
+					args=self.Config.Browser.ARGS,
+				)
+
+				context = await browser.new_context(
+					user_agent=' '.join(self.Config.Browser.USER_AGENT_PARTS),
+					viewport={'width': 1920, 'height': 1080},
+				)
+
+				page = await context.new_page()
+				await page.goto(
+					f'{self.Config.AgentRouter.BASE}/login',
+					wait_until='networkidle',
+					timeout=60000,
+				)
+
+				try:
+					await page.wait_for_function('document.readyState === "complete"', timeout=5000)
+				except Exception:
+					await page.wait_for_timeout(3000)
+
+				waf_cookies: dict[str, str] = {}
+				for _ in range(10):
+					cookies = await context.cookies()
+					waf_cookies = {
+						cookie['name']: cookie['value']
+						for cookie in cookies
+						if cookie.get('name') in self.Config.WAF.COOKIE_NAMES and cookie.get('value')
+					}
+					if 'acw_tc' in waf_cookies and 'acw_sc__v2' in waf_cookies:
+						break
+					await page.wait_for_timeout(1000)
+
+				logger.info(f'获得 {len(waf_cookies)} 个 AgentRouter WAF cookies', account_name)
+
+				return waf_cookies or None
+
+		except Exception as e:
+			logger.error(
+				message=f'获取 AgentRouter WAF cookies 时发生错误：{e}',
+				account_name=account_name,
+				exc_info=True,
+			)
+			return None
+
+		finally:
+			if context:
+				try:
+					await context.close()
+				except Exception:
+					pass
+			if browser:
+				try:
+					await browser.close()
+				except Exception:
+					pass
 
 	async def _get_waf_cookies_with_playwright(self, account_name: str) -> dict[str, str] | None:
 		"""

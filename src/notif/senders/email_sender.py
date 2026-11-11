@@ -39,7 +39,7 @@ class EmailSender:
 		from_addr = self.config.sender or self.config.user
 
 		msg = MIMEText(content, msg_type, 'utf-8')
-		msg['From'] = f'AnyRouter Assistant <{from_addr}>'
+		msg['From'] = f'Auto Checkin Assistant <{from_addr}>'
 		msg['To'] = self.config.to
 		msg['Subject'] = title
 

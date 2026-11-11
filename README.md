@@ -1,6 +1,6 @@
 # autocheck-anyrouter
 
-> 基于 Python 的 AnyRouter 多账号自动签到工具，支持多种通知方式和智能隐私保护 </br>
+> 基于 Python 的 AnyRouter / AgentRouter 多账号自动签到工具，支持多种通知方式和智能隐私保护 </br>
 > 🩷 本项目基于 [anyrouter-check-in](https://github.com/millylee/anyrouter-check-in) 实现核心签到功能，特别感谢 [Milly](https://github.com/millylee) 的付出与开源精神！
 
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/rakuyoMo/autocheck-anyrouter)](https://github.com/rakuyoMo/autocheck-anyrouter/releases)
@@ -15,6 +15,7 @@
 
 ### 核心功能
 - [x] 单个/多账号自动签到
+- [x] 同时支持 AnyRouter（`/api/user/sign_in`）与 AgentRouter（登录触发签到）
 - [x] 多平台通知，并且支持通过 Stencil 模板自定义通知内容
 - [x] 隐私保护和账号信息脱敏
 - [x] 同时支持 Fork 定时运行、Composite Action 调用两种方式
@@ -37,9 +38,10 @@
   - 点击右上角 "Fork" 按钮
 
 2. **获取账号信息**
-  - 访问 [AnyRouter](https://anyrouter.top/register?aff=sL91) 并登录
-  - 打开开发者工具 (F12)
-  - 获取 `session` cookie 和 `New-Api-User` 请求头值
+   - 访问 [AnyRouter](https://anyrouter.top/register?aff=sL91) 并登录
+   - 打开开发者工具 (F12)
+   - 获取 `session` cookie 和 `New-Api-User` 请求头值
+   - AgentRouter：访问 [AgentRouter](https://agentrouter.org) 并登录，获取 GitHub 的 `user_session` cookie（推荐），或 AgentRouter 账号密码 / session cookie
 
 3. **配置环境变量**
   - 进入 fork 后仓库的 `Settings` > `Environments` > `Environment secrets`
@@ -53,6 +55,7 @@
 > ⚠️ 关于签到时间的特别说明：
 > - Github Action 可能会[出现延迟](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，所以本定时只能满足 “当天一定会签到”，无法精准控制签到时间。
 > - AnyRouter 主站的签到逻辑似乎是 “本次签到后 24 小时，可再次签到”，似乎并非 “0 点后可再次签到”。
+> - AgentRouter 的签到额度在登录时发放，脚本每次运行都会重新登录一次；如果当天已签到，会通过签到日志确认并直接返回成功。
 
 签到成功后将在 Summary 面板展示签到结果：
 
@@ -103,9 +106,24 @@ jobs:
 
 ### 账号配置
 
+通用字段：
+
 - `name`（可选）：账号显示名称
+- `site`（可选）：站点，`anyrouter`（默认）或 `agentrouter`
+- `api_user`：API 用户标识（AgentRouter 为控制台用户 ID）
+- `optional`（可选）：设为 `true` 时，该账号签到失败不会触发失败通知（适合只做状态监控的账号）
+
+AnyRouter 字段：
+
 - `cookies`：登录后的 session cookie
-- `api_user`：API 用户标识
+
+AgentRouter 字段（`auth` 可选 `github` / `password` / `session`，默认自动推断）：
+
+- `github_session`：GitHub 登录后的 `user_session` cookie（`auth=github`，推荐）
+- `username` / `password`：AgentRouter 账号密码（`auth=password`）
+- `cookies`：AgentRouter 的 session cookie（`auth=session`，只能查询状态，无法触发签到）
+
+> AgentRouter 没有独立的签到接口，每日额度在**登录时**由服务端发放。因此脚本通过重新登录触发签到，并用 `/api/log/self?type=4` 核验今日记录。
 
 支持两种配置方式，可以同时使用（账号会自动合并并去重）：
 
@@ -130,6 +148,49 @@ jobs:
   }
 ]
 ```
+
+AgentRouter 示例（可混合配置在同一个数组中）：
+
+```json5
+[
+  {
+    // 推荐：GitHub 登录态，每天重走 OAuth 登录完成签到
+    "name": "AgentRouter GitHub",
+    "site": "agentrouter",
+    "auth": "github",
+    "github_session": "<github.com 的 user_session cookie>",
+    "api_user": "12345"
+  },
+  {
+    // 可选：账号密码登录
+    "name": "AgentRouter Password",
+    "site": "agentrouter",
+    "auth": "password",
+    "username": "your_username",
+    "password": "your_password"
+  },
+  {
+    // 可选：仅查询今日是否已签到，无法触发签到
+    "name": "AgentRouter Session",
+    "site": "agentrouter",
+    "auth": "session",
+    "cookies": {
+      "session": "..."
+    },
+    "api_user": "67890"
+  }
+]
+```
+
+#### AgentRouter 获取 GitHub 登录态
+
+1. 浏览器打开并登录 <https://github.com>
+2. 按 F12 打开开发者工具 → 应用（Application）→ Cookie → `https://github.com`
+3. 复制 `user_session` 的值，填入账号配置的 `github_session`
+4. 该 cookie 有效期通常较长（数月到一年）；若日志提示「GitHub 登录态已失效」，重新复制即可
+
+> 要求 GitHub 账号已经绑定到目标 AgentRouter 账号（AgentRouter 控制台 → 个人设置 → 绑定信息）。
+> 如果 GitHub 账号开启了严格的两步验证，自动登录可能会被要求二次验证。
 
 #### 方式二：使用 `ANYROUTER_ACCOUNT_*` 前缀（单账号格式）
 

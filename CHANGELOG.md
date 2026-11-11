@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+#### Add
+* 新增 AgentRouter 自动签到支持：站点在登录时发放每日额度，脚本通过重走 GitHub OAuth 登录（`auth=github`，推荐）或账号密码登录（`auth=password`）触发签到，并用 `/api/log/self?type=4` 核验今日记录。
+* 账号配置新增 `site` 字段（`anyrouter` / `agentrouter`），旧配置无需修改，默认按 AnyRouter 处理。
+* 新增 `auth=session` 模式：仅用 AgentRouter session cookie 查询今日签到状态与余额，不触发登录。
+* AgentRouter 余额历史使用 `agentrouter:api_user` 作为 key，避免与 AnyRouter 用户 ID 冲突。
+* 账号配置新增 `optional` 字段：可选账号签到失败时不触发失败通知，便于只监控某些账号。
+
 ---
 
 ## [1.5.0] (2026-05-14)

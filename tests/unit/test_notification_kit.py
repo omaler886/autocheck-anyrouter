@@ -123,7 +123,7 @@ class TestNotificationKit:
 		# 2. 字符串格式（向后兼容）
 		template_str = NotificationTemplate.from_value('旧格式内容')
 		assert template_str is not None
-		assert template_str.title == 'AnyRouter 签到提醒'
+		assert template_str.title == 'AnyRouter / AgentRouter 签到提醒'
 		assert template_str.content == '旧格式内容'
 
 		# 3. None 值

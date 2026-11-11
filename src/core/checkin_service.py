@@ -1,6 +1,10 @@
 import json
 import os
+from datetime import datetime
+from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 from playwright.async_api import async_playwright
@@ -9,14 +13,61 @@ from core.privacy_handler import PrivacyHandler
 from tools.logger import logger
 
 
+class _GitHubAuthorizeFormParser(HTMLParser):
+	"""解析 GitHub OAuth 授权确认页中的表单"""
+
+	def __init__(self):
+		super().__init__()
+		self.action: str | None = None
+		self.inputs: dict[str, str] = {}
+		self._in_form = False
+
+	def handle_starttag(self, tag: str, attrs):
+		attributes = dict(attrs)
+
+		if tag == 'form' and self.action is None:
+			action = attributes.get('action') or ''
+			if '/login/oauth/authorize' in action:
+				self.action = action
+				self._in_form = True
+			return
+
+		if tag == 'input' and self._in_form:
+			name = attributes.get('name')
+			if name:
+				self.inputs[name] = attributes.get('value') or ''
+
+	def handle_endtag(self, tag: str):
+		if tag == 'form' and self._in_form:
+			self._in_form = False
+
+
 class CheckinService:
-	"""AnyRouter 签到服务"""
+	"""多站点签到服务（AnyRouter / AgentRouter）"""
 
 	class Config:
 		"""服务配置"""
 
+		class Sites:
+			"""支持的站点"""
+
+			ANYROUTER = 'anyrouter'
+			AGENTROUTER = 'agentrouter'
+
+			BASE_URLS = {
+				ANYROUTER: 'https://anyrouter.top',
+				AGENTROUTER: 'https://agentrouter.org',
+			}
+
+		class Auth:
+			"""AgentRouter 登录方式"""
+
+			GITHUB = 'github'
+			PASSWORD = 'password'
+			SESSION = 'session'
+
 		class URLs:
-			"""URL 配置"""
+			"""AnyRouter URL 配置（保持向后兼容）"""
 
 			BASE = 'https://anyrouter.top'
 			LOGIN = f'{BASE}/login'
@@ -24,6 +75,22 @@ class CheckinService:
 			USER_INFO = f'{API_BASE}/user/self'
 			CHECKIN = f'{API_BASE}/user/sign_in'
 			CONSOLE = f'{BASE}/console'
+
+		class AgentRouter:
+			"""AgentRouter URL 与参数配置"""
+
+			BASE = 'https://agentrouter.org'
+			API_BASE = f'{BASE}/api'
+			STATUS = f'{API_BASE}/status'
+			USER_INFO = f'{API_BASE}/user/self'
+			LOGIN = f'{API_BASE}/user/login'
+			OAUTH_STATE = f'{API_BASE}/oauth/state'
+			OAUTH_GITHUB = f'{API_BASE}/oauth/github'
+			CHECKIN_LOG = f'{API_BASE}/log/self'
+			GITHUB_AUTHORIZE = 'https://github.com/login/oauth/authorize'
+			GITHUB_FALLBACK_CLIENT_ID = 'Ov23lidtiR4LeVZvVRNL'
+			QUOTA_PER_UNIT = 500000
+			CHECKIN_LOG_TYPE = 4
 
 		class Env:
 			"""环境变量配置"""
@@ -62,9 +129,48 @@ class CheckinService:
 			]
 
 		class WAF:
-			"""WAF 配置"""
+			"""AnyRouter WAF 配置"""
 
 			COOKIE_NAMES = ['acw_tc', 'cdn_sec_tc', 'acw_sc__v2']
+
+		class Time:
+			"""时间配置"""
+
+			AGENTROUTER_TIMEZONE = 'Asia/Shanghai'
+
+	# AgentRouter 的 github_client_id 在进程内缓存，避免每个账号都请求 /api/status
+	_agentrouter_github_client_id: str | None = None
+
+	@staticmethod
+	def get_site(account_info: dict[str, Any]) -> str:
+		"""获取账号所属站点，默认 AnyRouter（兼容旧配置）"""
+		site = str(account_info.get('site') or CheckinService.Config.Sites.ANYROUTER).strip().lower()
+		return site
+
+	@staticmethod
+	def get_balance_key(account_info: dict[str, Any], user_info: dict[str, Any] | None = None) -> str:
+		"""
+		生成用于余额历史记录的账号标识
+
+		AnyRouter 保持原有 api_user 作为 key，避免升级后误报余额变化；
+		AgentRouter 使用 site:api_user，防止与 AnyRouter 的用户 ID 冲突。
+		"""
+		site = CheckinService.get_site(account_info)
+		api_user = ''
+
+		if user_info and user_info.get('api_user'):
+			api_user = str(user_info['api_user'])
+
+		if not api_user:
+			api_user = str(account_info.get('api_user') or '')
+
+		if not api_user:
+			api_user = str(account_info.get('username') or account_info.get('name') or '')
+
+		if site == CheckinService.Config.Sites.ANYROUTER:
+			return api_user
+
+		return f'{site}:{api_user}'
 
 	async def check_in_account(
 		self,
@@ -83,8 +189,30 @@ class CheckinService:
 		"""
 		privacy_handler = PrivacyHandler(PrivacyHandler.should_show_sensitive_info())
 		account_name = privacy_handler.get_safe_account_name(account_info, account_index)
-		logger.processing(f'开始处理 {account_name}')
+		site = self.get_site(account_info)
 
+		logger.processing(f'开始处理 {account_name}（{site}）')
+
+		if site == self.Config.Sites.AGENTROUTER:
+			return await self._check_in_agentrouter(
+				account_info=account_info,
+				account_name=account_name,
+				privacy_handler=privacy_handler,
+			)
+
+		return await self._check_in_anyrouter(
+			account_info=account_info,
+			account_name=account_name,
+			privacy_handler=privacy_handler,
+		)
+
+	async def _check_in_anyrouter(
+		self,
+		account_info: dict[str, Any],
+		account_name: str,
+		privacy_handler: PrivacyHandler,
+	) -> tuple[bool, dict[str, Any] | None]:
+		"""AnyRouter 签到流程（session + WAF cookies + /api/user/sign_in）"""
 		# 解析账号配置
 		cookies_data = account_info.get('cookies', {})
 		api_user = account_info.get('api_user', '')
@@ -135,6 +263,7 @@ class CheckinService:
 				)
 				if user_info and user_info.get('success'):
 					logger.info(user_info['display'], account_name)
+					user_info['api_user'] = str(api_user)
 				elif user_info:
 					logger.warning(user_info.get('error', '未知错误'), account_name)
 
@@ -198,9 +327,478 @@ class CheckinService:
 				)
 				return False, None
 
+	async def _check_in_agentrouter(
+		self,
+		account_info: dict[str, Any],
+		account_name: str,
+		privacy_handler: PrivacyHandler,
+	) -> tuple[bool, dict[str, Any] | None]:
+		"""
+		AgentRouter 签到流程
+
+		AgentRouter 没有独立的签到接口：每日额度在「登录」时由服务端发放。
+		因此这里通过重新登录来触发签到，并用 /api/log/self?type=4 核验。
+		"""
+		auth = self._resolve_agentrouter_auth(account_info)
+		config_cookies = self._parse_cookies(account_info.get('cookies', {}))
+		api_user = str(account_info.get('api_user') or '')
+
+		if auth == self.Config.Auth.SESSION and not api_user:
+			logger.error('session 模式必须配置 api_user', account_name)
+			return False, None
+
+		async with httpx.AsyncClient(http2=True, timeout=30.0, follow_redirects=False) as client:
+			# 只把站点 cookie 发给 agentrouter.org，避免泄露到 github.com
+			for name, value in config_cookies.items():
+				client.cookies.set(name, value, domain='agentrouter.org')
+
+			try:
+				login_data: dict[str, Any] | None = None
+				login_failed_reason: str | None = None
+
+				if auth == self.Config.Auth.GITHUB:
+					login_data, login_failed_reason = await self._agentrouter_login_github(
+						client=client,
+						account_info=account_info,
+						account_name=account_name,
+					)
+				elif auth == self.Config.Auth.PASSWORD:
+					login_data, login_failed_reason = await self._agentrouter_login_password(
+						client=client,
+						account_info=account_info,
+						account_name=account_name,
+					)
+
+				if login_data and login_data.get('id'):
+					api_user = str(login_data['id'])
+
+				# 登录失败且没有可用的站点 session 时，没必要继续查询
+				if auth != self.Config.Auth.SESSION and login_data is None and not config_cookies:
+					logger.error(login_failed_reason or 'AgentRouter 登录失败', account_name)
+					return False, None
+
+				if not api_user:
+					logger.error(login_failed_reason or '未能获取 AgentRouter 用户 ID', account_name)
+					return False, None
+
+				headers = self._agentrouter_headers(api_user)
+
+				# 登录成功或 session 模式：获取余额
+				user_info = await self._agentrouter_get_user_info(
+					client=client,
+					headers=headers,
+					privacy_handler=privacy_handler,
+					account_name=account_name,
+				)
+				if user_info.get('success'):
+					logger.info(user_info['display'], account_name)
+				elif auth == self.Config.Auth.SESSION:
+					logger.error(user_info.get('error', 'AgentRouter session 已失效'), account_name)
+					return False, user_info
+
+				# 核验今日签到记录
+				checked_today = await self._agentrouter_has_checked_in_today(
+					client=client,
+					headers=headers,
+					account_name=account_name,
+				)
+				if checked_today is None:
+					# 日志接口不可用时，退回登录响应的 checked_in 标记
+					checked_today = bool((login_data or {}).get('checked_in'))
+
+				if checked_today:
+					logger.success('签到成功!（今日签到记录已确认）', account_name)
+					return True, user_info
+
+				if auth == self.Config.Auth.SESSION:
+					logger.error(
+						'今日尚未签到，且 session 模式无法触发签到（AgentRouter 仅在登录时发放额度）',
+						account_name,
+					)
+				elif login_data is not None:
+					logger.error(
+						login_failed_reason or '登录已完成，但未检测到今日签到记录',
+						account_name,
+					)
+				else:
+					logger.error(login_failed_reason or 'AgentRouter 登录失败', account_name)
+
+				return False, user_info
+
+			except httpx.TimeoutException:
+				logger.error('AgentRouter 请求超时', account_name)
+				return False, None
+			except httpx.RequestError as e:
+				logger.error(
+					message=f'AgentRouter 网络错误 - {str(e)[:50]}...',
+					account_name=account_name,
+				)
+				return False, None
+			except Exception as e:
+				logger.error(
+					message=f'AgentRouter 签到过程中发生错误 - {str(e)[:50]}...',
+					account_name=account_name,
+					exc_info=True,
+				)
+				return False, None
+
+	async def _agentrouter_login_github(
+		self,
+		client: httpx.AsyncClient,
+		account_info: dict[str, Any],
+		account_name: str,
+	) -> tuple[dict[str, Any] | None, str | None]:
+		"""使用 GitHub 登录态重走 OAuth 登录，登录成功即完成签到"""
+		github_session = str(account_info.get('github_session') or '').strip()
+		if not github_session:
+			return None, '缺少 github_session 配置'
+
+		client_id = await self._get_agentrouter_github_client_id(client)
+		if not client_id:
+			return None, '无法获取 AgentRouter 的 GitHub client_id'
+
+		headers = self._agentrouter_headers()
+
+		# 1. 获取签名 state，同时服务端会在 session cookie 中记录 oauth_state
+		state_response = await client.get(
+			self.Config.AgentRouter.OAUTH_STATE,
+			params={'mode': 'login'},
+			headers=headers,
+		)
+		state_data = self._safe_json(state_response)
+		state = str((state_data or {}).get('data') or '')
+		if state_response.status_code != 200 or not state:
+			return None, f'获取 OAuth state 失败（HTTP {state_response.status_code}）'
+
+		logger.debug(message='已获取 OAuth state，开始 GitHub 授权', tag='AgentRouter', account_name=account_name)
+
+		# 2. 用 GitHub 登录态换 code
+		github_cookies = {
+			'user_session': github_session,
+			'logged_in': 'yes',
+			'__Host-user_session_same_site': github_session,
+		}
+		github_headers = {
+			'User-Agent': ' '.join(self.Config.Browser.USER_AGENT_PARTS),
+			'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+			'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+		}
+
+		async with httpx.AsyncClient(
+			http2=True,
+			timeout=30.0,
+			follow_redirects=False,
+			cookies=github_cookies,
+			headers=github_headers,
+		) as github_client:
+			authorize_response = await github_client.get(
+				self.Config.AgentRouter.GITHUB_AUTHORIZE,
+				params={
+					'client_id': client_id,
+					'state': state,
+					'scope': 'user:email',
+				},
+			)
+
+			# 首次授权时 GitHub 会返回确认页，需要提交同意表单
+			if authorize_response.status_code == 200:
+				if urlparse(str(authorize_response.url)).path == '/login':
+					return None, 'GitHub 登录态已失效，请更新 github_session'
+
+				form = _GitHubAuthorizeFormParser()
+				form.feed(authorize_response.text)
+				if not form.action:
+					return None, 'GitHub 授权页解析失败（未找到表单）'
+
+				action = form.action
+				if action.startswith('http'):
+					post_url = action
+				elif action.startswith('/'):
+					post_url = f'https://github.com{action}'
+				else:
+					post_url = f'https://github.com/{action}'
+
+				form_data = dict(form.inputs)
+				form_data['authorize'] = '1'
+				authorize_response = await github_client.post(
+					post_url,
+					data=form_data,
+				)
+
+			location = authorize_response.headers.get('location', '')
+			code = self._extract_oauth_code(location)
+			if not code:
+				if '/login' in location:
+					return None, 'GitHub 登录态已失效，请更新 github_session'
+				if '/sessions/two-factor' in location:
+					return None, 'GitHub 账号启用了两步验证，无法自动登录'
+				return None, f'GitHub 授权失败（HTTP {authorize_response.status_code}）'
+
+		# 3. 回调 AgentRouter 完成登录（服务端在登录流程中发放签到额度）
+		callback_response = await client.get(
+			self.Config.AgentRouter.OAUTH_GITHUB,
+			params={'code': code, 'state': state, 'mode': 'login'},
+			headers=headers,
+		)
+		callback_data = self._safe_json(callback_response)
+
+		if callback_response.status_code != 200:
+			return None, f'AgentRouter OAuth 回调失败（HTTP {callback_response.status_code}）'
+
+		if not (callback_data or {}).get('success'):
+			message = str((callback_data or {}).get('message') or '未知错误')
+			return None, f'AgentRouter 登录失败 - {message}'
+
+		user_data = (callback_data or {}).get('data') or {}
+		logger.debug(
+			message=f'GitHub OAuth 登录成功（用户 ID {user_data.get("id")}）',
+			tag='AgentRouter',
+			account_name=account_name,
+		)
+		return user_data, None
+
+	async def _agentrouter_login_password(
+		self,
+		client: httpx.AsyncClient,
+		account_info: dict[str, Any],
+		account_name: str,
+	) -> tuple[dict[str, Any] | None, str | None]:
+		"""使用用户名/密码登录触发签到"""
+		username = str(account_info.get('username') or account_info.get('email') or '').strip()
+		password = str(account_info.get('password') or '')
+
+		if not username or not password:
+			return None, '缺少 username/password 配置'
+
+		headers = self._agentrouter_headers()
+		headers.update({
+			'Content-Type': 'application/json',
+			'X-Requested-With': 'XMLHttpRequest',
+		})  # fmt: skip
+
+		response = await client.post(
+			self.Config.AgentRouter.LOGIN,
+			json={'username': username, 'password': password},
+			headers=headers,
+		)
+		data = self._safe_json(response)
+
+		if response.status_code == 429:
+			return None, '登录请求被限流（HTTP 429），请稍后重试'
+
+		if response.status_code != 200:
+			return None, f'登录失败（HTTP {response.status_code}）'
+
+		if not (data or {}).get('success'):
+			message = str((data or {}).get('message') or '未知错误')
+			return None, f'登录失败 - {message}'
+
+		user_data = (data or {}).get('data') or {}
+		logger.debug(
+			message=f'密码登录成功（用户 ID {user_data.get("id")}）',
+			tag='AgentRouter',
+			account_name=account_name,
+		)
+		return user_data, None
+
+	async def _get_agentrouter_github_client_id(self, client: httpx.AsyncClient) -> str | None:
+		"""从 /api/status 获取 GitHub OAuth client_id"""
+		if self._agentrouter_github_client_id:
+			return self._agentrouter_github_client_id
+
+		try:
+			response = await client.get(
+				self.Config.AgentRouter.STATUS,
+				headers=self._agentrouter_headers(),
+			)
+			data = self._safe_json(response) or {}
+			client_id = str((data.get('data') or {}).get('github_client_id') or '')
+		except Exception:
+			client_id = ''
+
+		if not client_id:
+			client_id = self.Config.AgentRouter.GITHUB_FALLBACK_CLIENT_ID
+
+		self._agentrouter_github_client_id = client_id
+		return client_id
+
+	async def _agentrouter_get_user_info(
+		self,
+		client: httpx.AsyncClient,
+		headers: dict[str, str],
+		privacy_handler: PrivacyHandler,
+		account_name: str,
+	) -> dict[str, Any]:
+		"""获取 AgentRouter 用户余额"""
+		try:
+			response = await client.get(
+				self.Config.AgentRouter.USER_INFO,
+				headers=headers,
+				timeout=30,
+			)
+
+			if response.status_code != 200:
+				return {
+					'success': False,
+					'error': f'获取用户信息失败：HTTP {response.status_code}',
+				}
+
+			data = self._safe_json(response)
+			if not data:
+				return {
+					'success': False,
+					'error': '获取用户信息失败：无效的 JSON 响应',
+				}
+
+			if not data.get('success'):
+				return {
+					'success': False,
+					'error': data.get('message', '获取用户信息失败：API 错误'),
+				}
+
+			user_data = data.get('data') or {}
+			quota = round(user_data.get('quota', 0) / self.Config.AgentRouter.QUOTA_PER_UNIT, 2)
+			used_quota = round(user_data.get('used_quota', 0) / self.Config.AgentRouter.QUOTA_PER_UNIT, 2)
+			return {
+				'success': True,
+				'quota': quota,
+				'used_quota': used_quota,
+				'api_user': str(user_data.get('id') or headers.get('new-api-user') or ''),
+				'display': privacy_handler.get_safe_balance_display(quota=quota, used=used_quota),
+			}
+
+		except httpx.TimeoutException:
+			return {
+				'success': False,
+				'error': '获取用户信息失败：请求超时',
+			}
+
+		except httpx.RequestError:
+			return {
+				'success': False,
+				'error': '获取用户信息失败：网络错误',
+			}
+
+		except Exception as e:
+			return {
+				'success': False,
+				'error': f'获取用户信息失败：{str(e)[:50]}...',
+			}
+
+	async def _agentrouter_has_checked_in_today(
+		self,
+		client: httpx.AsyncClient,
+		headers: dict[str, str],
+		account_name: str,
+	) -> bool | None:
+		"""
+		查询签到日志，判断今天是否已签到
+
+		Returns:
+		    True/False：日志接口正常；None：日志接口不可用
+		"""
+		try:
+			response = await client.get(
+				self.Config.AgentRouter.CHECKIN_LOG,
+				params={
+					'type': self.Config.AgentRouter.CHECKIN_LOG_TYPE,
+					'p': 1,
+					'page_size': 10,
+				},
+				headers=headers,
+				timeout=30,
+			)
+
+			if response.status_code != 200:
+				logger.debug(
+					message=f'签到日志接口返回 HTTP {response.status_code}',
+					tag='AgentRouter',
+					account_name=account_name,
+				)
+				return None
+
+			data = self._safe_json(response)
+			if not data or not data.get('success'):
+				return None
+
+			items = (data.get('data') or {}).get('items') or []
+			timezone = ZoneInfo(self.Config.Time.AGENTROUTER_TIMEZONE)
+			today = datetime.now(timezone).strftime('%Y-%m-%d')
+
+			for item in items:
+				created_at = item.get('created_at') or 0
+				try:
+					log_date = datetime.fromtimestamp(int(created_at), timezone).strftime('%Y-%m-%d')
+				except (TypeError, ValueError, OSError):
+					continue
+
+				if log_date == today:
+					return True
+
+			return False
+
+		except Exception:
+			return None
+
+	@staticmethod
+	def _resolve_agentrouter_auth(account_info: dict[str, Any]) -> str:
+		"""推断 AgentRouter 登录方式"""
+		auth = str(account_info.get('auth') or '').strip().lower()
+		if auth in (
+			CheckinService.Config.Auth.GITHUB,
+			CheckinService.Config.Auth.PASSWORD,
+			CheckinService.Config.Auth.SESSION,
+		):
+			return auth
+
+		if account_info.get('github_session'):
+			return CheckinService.Config.Auth.GITHUB
+
+		if account_info.get('username') and account_info.get('password'):
+			return CheckinService.Config.Auth.PASSWORD
+
+		return CheckinService.Config.Auth.SESSION
+
+	@staticmethod
+	def _agentrouter_headers(api_user: str = '') -> dict[str, str]:
+		"""AgentRouter 通用请求头"""
+		headers = {
+			'User-Agent': ' '.join(CheckinService.Config.Browser.USER_AGENT_PARTS),
+			'Accept': 'application/json, text/plain, */*',
+			'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+			'Referer': f'{CheckinService.Config.AgentRouter.BASE}/console',
+			'Origin': CheckinService.Config.AgentRouter.BASE,
+		}
+		if api_user:
+			headers['new-api-user'] = api_user
+		return headers
+
+	@staticmethod
+	def _safe_json(response) -> dict[str, Any] | None:
+		"""安全解析 JSON 响应"""
+		try:
+			data = response.json()
+			return data if isinstance(data, dict) else None
+		except (json.JSONDecodeError, ValueError):
+			return None
+
+	@staticmethod
+	def _extract_oauth_code(location: str) -> str | None:
+		"""从 OAuth 回调地址中提取 code"""
+		if not location:
+			return None
+
+		query = urlparse(location).query
+		codes = parse_qs(query).get('code') or []
+		if not codes:
+			return None
+
+		code = codes[0].strip()
+		return code or None
+
 	async def _get_waf_cookies_with_playwright(self, account_name: str) -> dict[str, str] | None:
 		"""
-		使用 Playwright 获取 WAF cookies（无痕模式）
+		使用 Playwright 获取 AnyRouter WAF cookies（无痕模式）
 
 		Args:
 		    account_name: 账号名称（用于日志）
@@ -293,7 +891,7 @@ class CheckinService:
 		privacy_handler: PrivacyHandler,
 	) -> dict[str, Any]:
 		"""
-		获取用户信息
+		获取 AnyRouter 用户信息
 
 		Args:
 		    client: httpx 客户端

@@ -38,7 +38,7 @@ class Application:
 	async def run(self):
 		"""执行签到流程"""
 		logger.info(
-			message='AnyRouter.top 多账号自动签到脚本启动（使用 Playwright）',
+			message='AnyRouter / AgentRouter 多账号自动签到脚本启动（使用 Playwright）',
 			tag='系统',
 			show_timestamp=True,
 		)
@@ -69,7 +69,6 @@ class Application:
 		has_any_failed = False  # 是否有任意账号失败
 
 		for i, account in enumerate(accounts):
-			api_user = account.get('api_user', '')
 			try:
 				success, user_info = await self.checkin_service.check_in_account(account, i)
 				# 日志使用脱敏名称，通知使用完整名称
@@ -84,6 +83,9 @@ class Application:
 
 				if success:
 					success_count += 1
+				elif account.get('optional'):
+					# 可选账号（例如只能查询状态的 AgentRouter session）失败时不触发通知
+					logger.warning('可选账号签到失败，不计入通知失败条件', safe_account_name)
 				else:
 					# 记录有失败账号
 					has_any_failed = True
@@ -94,8 +96,10 @@ class Application:
 					current_quota = user_info['quota']
 					current_used = user_info['used_quota']
 
-					# 生成账号标识和余额 hash
-					account_key = self.balance_manager.generate_account_key(api_user)
+					# 生成账号标识和余额 hash（AgentRouter 使用 site:api_user，避免跨站点冲突）
+					account_key = self.balance_manager.generate_account_key(
+						CheckinService.get_balance_key(account, user_info)
+					)
 					current_balance_hash = self.balance_manager.generate_balance_hash(
 						quota=current_quota,
 						used=current_used,
@@ -398,15 +402,66 @@ class Application:
 				logger.error(f'账号 {i + 1} 配置格式不正确，已忽略')
 				continue
 
-			# 缺少必需字段
-			if 'cookies' not in account or 'api_user' not in account:
-				# 无效配置也会出现在公共日志中，因此账号名需要和正常日志保持同一套脱敏规则。
+			site = CheckinService.get_site(account)
+
+			# 不支持的站点
+			if site not in CheckinService.Config.Sites.BASE_URLS:
 				safe_account_name = self.privacy_handler.get_safe_account_name(
 					account_info=account,
 					account_index=i,
 				)
-				logger.error(f'"{safe_account_name}" 缺少必需字段 (cookies, api_user)，已忽略')
+				logger.error(f'"{safe_account_name}" 使用了不支持的 site "{site}"，已忽略')
 				continue
+
+			# AnyRouter 需要 cookies + api_user
+			if site == CheckinService.Config.Sites.ANYROUTER:
+				if 'cookies' not in account or 'api_user' not in account:
+					# 无效配置也会出现在公共日志中，因此账号名需要和正常日志保持同一套脱敏规则。
+					safe_account_name = self.privacy_handler.get_safe_account_name(
+						account_info=account,
+						account_index=i,
+					)
+					logger.error(f'"{safe_account_name}" 缺少必需字段 (cookies, api_user)，已忽略')
+					continue
+			else:
+				# AgentRouter 支持 github / password / session 三种方式
+				auth = CheckinService._resolve_agentrouter_auth(account)
+				has_cookies = bool(account.get('cookies'))
+				has_password = bool(account.get('username') and account.get('password'))
+				has_github = bool(account.get('github_session'))
+
+				if auth == CheckinService.Config.Auth.GITHUB and not has_github:
+					safe_account_name = self.privacy_handler.get_safe_account_name(
+						account_info=account,
+						account_index=i,
+					)
+					logger.error(f'"{safe_account_name}" 的 github 模式缺少 github_session，已忽略')
+					continue
+
+				if auth == CheckinService.Config.Auth.PASSWORD and not has_password:
+					safe_account_name = self.privacy_handler.get_safe_account_name(
+						account_info=account,
+						account_index=i,
+					)
+					logger.error(f'"{safe_account_name}" 的 password 模式缺少 username/password，已忽略')
+					continue
+
+				if auth == CheckinService.Config.Auth.SESSION and not has_cookies:
+					safe_account_name = self.privacy_handler.get_safe_account_name(
+						account_info=account,
+						account_index=i,
+					)
+					logger.error(f'"{safe_account_name}" 的 session 模式缺少 cookies，已忽略')
+					continue
+
+				# session 模式无法从登录响应拿到用户 ID，必须显式配置 api_user
+				if auth == CheckinService.Config.Auth.SESSION and not account.get('api_user'):
+					safe_account_name = self.privacy_handler.get_safe_account_name(
+						account_info=account,
+						account_index=i,
+					)
+					logger.error(f'"{safe_account_name}" 的 session 模式缺少 api_user，已忽略')
+					continue
 
 			# name 字段为空字符串
 			if 'name' in account and not account['name']:
@@ -527,16 +582,19 @@ class Application:
 		name = account.get('name', '')
 		cookies = account.get('cookies', '')
 		api_user = account.get('api_user', '')
+		site = CheckinService.get_site(account)
+		auth = account.get('auth', '')
+		github_session = account.get('github_session', '')
 
 		# cookies 可能是字典，需要序列化为字符串
 		if isinstance(cookies, dict):
 			cookies = json.dumps(cookies, sort_keys=True)
 
-		return f'{name}|{cookies}|{api_user}'
+		return f'{site}|{name}|{cookies}|{api_user}|{auth}|{github_session}'
 
 	def _print_account_config_guide(self):
 		"""打印账号配置指南"""
-		logger.print_banner('👋 欢迎使用 AnyRouter 自动签到工具！')
+		logger.print_banner('👋 欢迎使用 AnyRouter / AgentRouter 自动签到工具！')
 		logger.print_multiline([
 			'',
 			'❌ 检测到您还未配置账号信息',
@@ -550,11 +608,35 @@ class Application:
 			f'📝 方式一：使用 {CheckinService.Config.Env.ACCOUNTS_KEY}（数组格式）',
 			'[',
 			'  {',
-			'    "name": "账号1",',
+			'    "name": "AnyRouter 账号",',
+			'    "site": "anyrouter",',
 			'    "cookies": "cookie1=value1; cookie2=value2",',
 			'    "api_user": "your_api_user"',
+			'  },',
+			'  {',
+			'    "name": "AgentRouter 账号",',
+			'    "site": "agentrouter",',
+			'    "auth": "github",',
+			'    "github_session": "github_user_session",',
+			'    "api_user": "your_agentrouter_user_id"',
 			'  }',
 			']',
+			'',
+			'📝 AgentRouter 也支持账号密码方式：',
+			'{',
+			'  "site": "agentrouter",',
+			'  "auth": "password",',
+			'  "username": "your_username",',
+			'  "password": "your_password"',
+			'}',
+			'',
+			'📝 或仅有 session 的只读检查方式：',
+			'{',
+			'  "site": "agentrouter",',
+			'  "auth": "session",',
+			'  "cookies": {"session": "your_session"},',
+			'  "api_user": "your_agentrouter_user_id"',
+			'}',
 			'',
 			f'📝 方式二：使用 {CheckinService.Config.Env.ACCOUNT_PREFIX}* 前缀（单账号格式）',
 			f'   例如：{CheckinService.Config.Env.ACCOUNT_PREFIX}ALICE',
@@ -567,6 +649,7 @@ class Application:
 			'💡 提示：',
 			'- 两种方式可以同时使用，账号会自动合并',
 			'- name 字段为账号显示名称（可选）',
-			'- cookies 为登录后的 cookie 字符串',
-			'- api_user 为 API 用户标识',
+			'- site 字段可选，默认 anyrouter',
+			'- AgentRouter 的签到额度在登录时发放，需配置 github_session 或 username/password 才能自动触发',
+			'- 仅配置 session 时只能查询今日是否已签到，无法触发签到',
 		])  # fmt: skip

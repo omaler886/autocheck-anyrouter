@@ -55,7 +55,7 @@ class GitHubReporter:
 			lines = []
 
 			# 主标题
-			lines.append('## 🎯 AnyRouter 签到任务完成')
+			lines.append('## 🎯 AnyRouter / AgentRouter 签到任务完成')
 			lines.append('')
 
 			# 状态标题

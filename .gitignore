@@ -7,3 +7,14 @@ __pycache__
 
 # 测试环境配置
 .env.test
+
+# 本地运行配置
+.env
+.venv
+accounts.json
+accounts.json.bak-*
+balance_hash.txt
+.agentrouter_password.tmp
+
+# 本地测试临时目录
+.pytest_tmp

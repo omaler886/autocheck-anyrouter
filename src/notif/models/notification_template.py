@@ -32,7 +32,7 @@ class NotificationTemplate:
 			title = value.get('title')
 			content = value.get('content', '')
 		else:
-			title = 'AnyRouter 签到提醒'
+			title = 'AnyRouter / AgentRouter 签到提醒'
 			content = value
 
 		return cls(

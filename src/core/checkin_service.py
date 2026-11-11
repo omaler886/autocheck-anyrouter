@@ -848,8 +848,9 @@ class CheckinService:
 				)
 
 				page = await context.new_page()
+				# 直接打开会被 WAF 挑战的 API，让挑战脚本在真实页面里执行
 				await page.goto(
-					f'{self.Config.AgentRouter.BASE}/login',
+					f'{self.Config.AgentRouter.OAUTH_STATE}?mode=login',
 					wait_until='networkidle',
 					timeout=60000,
 				)
@@ -871,7 +872,10 @@ class CheckinService:
 						break
 					await page.wait_for_timeout(1000)
 
-				logger.info(f'获得 {len(waf_cookies)} 个 AgentRouter WAF cookies', account_name)
+				logger.info(
+					f'获得 {len(waf_cookies)} 个 AgentRouter WAF cookies: {sorted(waf_cookies)}',
+					account_name,
+				)
 
 				return waf_cookies or None
 

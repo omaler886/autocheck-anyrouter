@@ -79,7 +79,9 @@ class CheckinService:
 		class AgentRouter:
 			"""AgentRouter URL 与参数配置"""
 
-			BASE = 'https://agentrouter.org'
+			# 官方备用域名，与主域名功能完全一致；主域名在部分 IP（如 GitHub Actions
+			# runner）会被 WAF/风控返回空响应，备用域名更稳定。
+			BASE = 'https://ps.air-outer.com'
 			API_BASE = f'{BASE}/api'
 			STATUS = f'{API_BASE}/status'
 			USER_INFO = f'{API_BASE}/user/self'
@@ -468,7 +470,8 @@ class CheckinService:
 		state_data = self._safe_json(state_response)
 		state = str((state_data or {}).get('data') or '')
 		if state_response.status_code != 200 or not state:
-			return None, f'获取 OAuth state 失败（HTTP {state_response.status_code}）'
+			detail = str((state_data or {}).get('message') or state_response.text[:120]).strip()
+			return None, f'获取 OAuth state 失败（HTTP {state_response.status_code}）：{detail}'
 
 		logger.debug(message='已获取 OAuth state，开始 GitHub 授权', tag='AgentRouter', account_name=account_name)
 

@@ -832,13 +832,16 @@ class CheckinService:
 
 		try:
 			async with async_playwright() as p:
-				is_ci = any(
-					os.getenv(env) == 'true'
-					for env in (self.Config.Env.CI, self.Config.Env.GITHUB_ACTIONS)
-				)  # fmt: skip
+				# 有 DISPLAY（如 Actions 里的 xvfb-run）时使用有头浏览器，
+				# 更容易通过阿里云 WAF 的 JS 挑战；本地 Windows 无 DISPLAY，保持无头。
+				headless = not bool(os.getenv('DISPLAY'))
+				if os.getenv('AGENTROUTER_HEADED') == 'true':
+					headless = False
+
+				logger.info(f'AgentRouter WAF 浏览器模式: {"headless" if headless else "headed"}', account_name)
 
 				browser = await p.chromium.launch(
-					headless=is_ci,
+					headless=headless,
 					args=self.Config.Browser.ARGS,
 				)
 

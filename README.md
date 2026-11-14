@@ -125,6 +125,21 @@ AgentRouter 字段（`auth` 可选 `github` / `password` / `session`，默认自
 
 > AgentRouter 没有独立的签到接口，每日额度在**登录时**由服务端发放。因此脚本通过重新登录触发签到，并用 `/api/log/self?type=4` 核验今日记录。
 
+### AgentRouter WAF 与代理（`AGENTROUTER_PROXY`）
+
+AgentRouter 的阿里云 WAF 会拦截机房 IP（含 GitHub Actions runner）：`/api/*` 返回 HTML 挑战页而非 JSON，无头浏览器也拿不到完整的 WAF cookies。住宅宽带与部分海外 VPS 的 IP 不受影响。
+
+如果您的运行环境被拦（日志出现「获取 OAuth state 失败……`<!doctype html>`」），可设置环境变量 `AGENTROUTER_PROXY`（如 `socks5h://127.0.0.1:11080`），让 AgentRouter 站点的 API 请求全部走该 SOCKS5 代理（GitHub OAuth 授权仍直连 github.com）。未设置时行为不变（直连 + Playwright 过 WAF 挑战兜底）。
+
+代理出口需要一个 WAF 不拦的 IP。常见做法是在一台符合条件的 VPS 上用 SSH 动态转发建立本地隧道：
+
+```bash
+# 建议配合 authorized_keys 的 permitopen 限制可转发的目标域名
+ssh -D 127.0.0.1:11080 -N -f user@your-vps
+```
+
+然后把 `AGENTROUTER_PROXY` 注入签到 workflow（参考 `.github/workflows/checkin-v3.yml` 中的隧道建立与自检步骤）。
+
 支持两种配置方式，可以同时使用（账号会自动合并并去重）：
 
 #### 方式一：使用 `ANYROUTER_ACCOUNTS`（数组格式）

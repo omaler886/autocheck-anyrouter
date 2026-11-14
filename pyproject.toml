@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "AnyRouter / AgentRouter 自动签到工具，支持多种通知方式和自定义配置"
 requires-python = ">=3.11"
 dependencies = [
-  "httpx[http2]==0.28.1",
+  "httpx[http2,socks]==0.28.1",
   "json5==0.10.0",
   "playwright==1.55.0",
   "python-dotenv==1.1.1",

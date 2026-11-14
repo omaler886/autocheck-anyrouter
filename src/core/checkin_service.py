@@ -101,6 +101,7 @@ class CheckinService:
 			ACCOUNT_PREFIX = 'ANYROUTER_ACCOUNT_'
 			SHOW_SENSITIVE_INFO = 'SHOW_SENSITIVE_INFO'
 			REPO_VISIBILITY = 'REPO_VISIBILITY'
+			AGENTROUTER_PROXY = 'AGENTROUTER_PROXY'
 			ACTIONS_RUNNER_DEBUG = 'ACTIONS_RUNNER_DEBUG'
 			GITHUB_STEP_SUMMARY = 'GITHUB_STEP_SUMMARY'
 			CI = 'CI'
@@ -349,7 +350,13 @@ class CheckinService:
 			logger.error('session 模式必须配置 api_user', account_name)
 			return False, None
 
-		async with httpx.AsyncClient(http2=True, timeout=30.0, follow_redirects=False) as client:
+		# GitHub Actions 等机房 IP 会被阿里云 WAF 拦截；配置了专用代理（如 hk3 SSH
+		# SOCKS，出口为香港 IP）时，AgentRouter 的全部 API 请求改走代理。
+		proxy = self._agentrouter_proxy()
+		if proxy:
+			logger.info('AgentRouter API 走专用代理绕过 WAF', account_name)
+
+		async with httpx.AsyncClient(http2=True, timeout=30.0, follow_redirects=False, proxy=proxy) as client:
 			# 只把站点 cookie 发给 agentrouter.org，避免泄露到 github.com
 			for name, value in config_cookies.items():
 				client.cookies.set(name, value, domain='agentrouter.org')
@@ -796,6 +803,20 @@ class CheckinService:
 		return headers
 
 	@staticmethod
+	def _agentrouter_proxy() -> str | None:
+		"""AgentRouter 专用代理地址（如 socks5h://127.0.0.1:11080），未配置返回 None"""
+		proxy = os.getenv(CheckinService.Config.Env.AGENTROUTER_PROXY, '').strip()
+		return proxy or None
+
+	@staticmethod
+	def _agentrouter_proxy_playwright() -> dict[str, str] | None:
+		"""转换代理为 Playwright 可用格式（Chromium 的 socks5:// 即远端解析域名）"""
+		proxy = CheckinService._agentrouter_proxy()
+		if not proxy:
+			return None
+		return {'server': proxy.replace('socks5h://', 'socks5://', 1)}
+
+	@staticmethod
 	def _safe_json(response) -> dict[str, Any] | None:
 		"""安全解析 JSON 响应"""
 		try:
@@ -845,9 +866,17 @@ class CheckinService:
 					args=self.Config.Browser.ARGS,
 				)
 
+				# 配置了专用代理时，WAF 浏览器也要走同一出口，保证 cookie 与后续 API 请求同源
+				context_kwargs: dict[str, Any] = {}
+				proxy_server = self._agentrouter_proxy_playwright()
+				if proxy_server:
+					logger.info('AgentRouter WAF 浏览器走专用代理', account_name)
+					context_kwargs['proxy'] = proxy_server
+
 				context = await browser.new_context(
 					user_agent=' '.join(self.Config.Browser.USER_AGENT_PARTS),
 					viewport={'width': 1920, 'height': 1080},
+					**context_kwargs,
 				)
 
 				page = await context.new_page()

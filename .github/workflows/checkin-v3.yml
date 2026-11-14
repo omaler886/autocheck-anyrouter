@@ -60,6 +60,56 @@ jobs:
       - name: 🖥️ 安装 Xvfb
         run: sudo apt-get update && sudo apt-get install -y xvfb
 
+      - name: 🛡️ 建立 hk3 SOCKS 隧道（AgentRouter 绕 WAF）
+        # Actions 的美国出口 IP 会被 AgentRouter 的阿里云 WAF 拦（只拿到 acw_tc，
+        # 拿不到 acw_sc__v2）；hk3 香港 IP 直连 API 正常。这里通过专用 SSH key
+        # （hk3 上限制了 permitopen，只能转发 agentrouter 两个域名）建立 SOCKS5 隧道。
+        env:
+          HK3_TUNNEL_KEY: ${{ secrets.HK3_TUNNEL_KEY }}
+          HK3_TUNNEL_HOST: ${{ secrets.HK3_TUNNEL_HOST }}
+          HK3_TUNNEL_KNOWN_HOSTS: ${{ secrets.HK3_TUNNEL_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$HK3_TUNNEL_KEY" ] || [ -z "$HK3_TUNNEL_HOST" ]; then
+            echo "::warning::未配置 HK3_TUNNEL_KEY / HK3_TUNNEL_HOST，AgentRouter 将直连（大概率被 WAF 拦截）"
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HK3_TUNNEL_KEY" > ~/.ssh/hk3_tunnel_key
+          chmod 600 ~/.ssh/hk3_tunnel_key
+
+          # 优先固定主机公钥防中间人；未配置时退回 accept-new（专用 key 已有 permitopen 限制，风险可控）
+          hostkey_opts=(-o StrictHostKeyChecking=accept-new)
+          if [ -n "$HK3_TUNNEL_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$HK3_TUNNEL_KNOWN_HOSTS" > ~/.ssh/hk3_known_hosts
+            hostkey_opts=(-o UserKnownHostsFile="$HOME/.ssh/hk3_known_hosts" -o StrictHostKeyChecking=yes)
+          fi
+
+          ssh "${hostkey_opts[@]}" \
+              -i ~/.ssh/hk3_tunnel_key \
+              -o BatchMode=yes \
+              -o ConnectTimeout=15 \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=6 \
+              -o ExitOnForwardFailure=yes \
+              -D 127.0.0.1:11080 \
+              -N -f "$HK3_TUNNEL_HOST"
+
+          # 自检：必须能从 hk3 出口拿到 AgentRouter 的 JSON 才算隧道就绪
+          if curl -s --max-time 20 --proxy socks5h://127.0.0.1:11080 \
+              https://ps.air-outer.com/api/oauth/state?mode=login | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
+            echo "AGENTROUTER_PROXY=socks5h://127.0.0.1:11080" >> "$GITHUB_ENV"
+            echo "✅ SOCKS 隧道就绪，AgentRouter 将通过 hk3 出口访问"
+          else
+            echo "::warning::SOCKS 隧道自检失败，AgentRouter 将直连（可能被 WAF 拦截）"
+          fi
+
       - name: 🚀 执行签到任务
-        # AgentRouter 的阿里云 WAF 需要真实有头浏览器过挑战，用 Xvfb 提供虚拟显示
+        # AgentRouter 的阿里云 WAF 需要真实有头浏览器过挑战，用 Xvfb 提供虚拟显示；
+        # 配置了 AGENTROUTER_PROXY 时其 API 请求直接走 hk3 隧道，无需过挑战。
         run: xvfb-run -a mise run checkin
+
+      - name: 🧹 关闭 SSH 隧道
+        if: always()
+        run: pkill -f 'ssh.*11080' || true

@@ -3,6 +3,7 @@ import os
 import sys
 from datetime import datetime, tzinfo
 from datetime import timezone as datetime_timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -44,7 +45,9 @@ class Application:
 		)
 
 		# 加载账号配置
-		accounts = self._load_accounts()
+		accounts = self._select_target_accounts(self._load_accounts())
+		if not self._validate_run_configuration(accounts):
+			sys.exit(1)
 		if not accounts:
 			logger.print_multiline([
 				'',
@@ -67,10 +70,18 @@ class Application:
 		current_balances = {}  # 当前余额数据（仅内存中使用，用于显示）
 		has_any_balance_changed = False  # 是否有任意账号余额变化
 		has_any_failed = False  # 是否有任意账号失败
+		is_strict_run = bool(os.getenv('CHECKIN_EXPECTED_ACCOUNTS', '').strip())
+		seen_account_ids: set[str] = set()
 
 		for i, account in enumerate(accounts):
 			try:
 				success, user_info = await self.checkin_service.check_in_account(account, i)
+				if is_strict_run and success and user_info and user_info.get('api_user'):
+					identity = f'{CheckinService.get_site(account)}:{user_info["api_user"]}'
+					if identity in seen_account_ids:
+						success = False
+						user_info['checkin_error'] = '两个 PAT 返回了相同的账户身份，请分别使用两个账号的 PAT'
+					seen_account_ids.add(identity)
 				# 日志使用脱敏名称，通知使用完整名称
 				safe_account_name = self.privacy_handler.get_safe_account_name(account, i)
 				full_account_name = self.privacy_handler.get_full_account_name(account, i)
@@ -83,7 +94,7 @@ class Application:
 
 				if success:
 					success_count += 1
-				elif account.get('optional'):
+				elif account.get('optional') and not is_strict_run:
 					# 可选账号（例如只能查询状态的 AgentRouter session）失败时不触发通知
 					logger.warning('可选账号签到失败，不计入通知失败条件', safe_account_name)
 				else:
@@ -136,6 +147,9 @@ class Application:
 					# 获取余额失败，无法判断变化
 					balance_changed = None
 					error = user_info.get('error', '未知错误')
+
+				if not success and user_info and user_info.get('checkin_error'):
+					error = user_info['checkin_error']
 
 				# 一次性创建账号结果（通知使用完整名称）
 				account_result = AccountResult(
@@ -265,8 +279,51 @@ class Application:
 			account_results=summary_results,
 		)
 
-		# 设置退出码
-		sys.exit(0 if success_count > 0 else 1)
+		# 必需账号全部成功后，看门狗才能把本次运行作为当天完成记录。
+		has_required_failure = has_any_failed or (is_strict_run and success_count != total_count)
+		sys.exit(0 if success_count > 0 and not has_required_failure else 1)
+
+	def _select_target_accounts(self, accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+		"""按本次任务的站点筛选账号；未配置过滤条件时返回全部账号。"""
+		site_filter = os.getenv('CHECKIN_SITE_FILTER', '').strip().lower()
+		if not site_filter:
+			return accounts
+		sites = {site.strip() for site in site_filter.split(',') if site.strip()}
+		if not sites or not sites.issubset(CheckinService.Config.Sites.BASE_URLS):
+			logger.error('CHECKIN_SITE_FILTER 包含不支持的站点')
+			raise ValueError('无效的签到站点过滤条件')
+		selected = [account for account in accounts if CheckinService.get_site(account) in sites]
+		logger.info(f'本次处理 {len(selected)} 个账号，其他站点的 {len(accounts) - len(selected)} 个账号已跳过')
+		return selected
+
+	def _validate_run_configuration(self, accounts: list[dict[str, Any]]) -> bool:
+		"""核验任务要求的账号数量与认证方式；错误时返回 False 并记录安全提示。"""
+		expected = os.getenv('CHECKIN_EXPECTED_ACCOUNTS', '').strip()
+		if expected:
+			if not expected.isdecimal() or not 1 <= int(expected) <= 100:
+				logger.error('CHECKIN_EXPECTED_ACCOUNTS 必须为 1 至 100 的整数')
+				return False
+			if len(accounts) != int(expected):
+				logger.error(f'本次必须配置 {int(expected)} 个账号，实际可用配置为 {len(accounts)} 个')
+				return False
+		required_auth = os.getenv('CHECKIN_AUTH_REQUIRED', '').strip().lower()
+		if required_auth not in ('', 'pat'):
+			logger.error('CHECKIN_AUTH_REQUIRED 仅支持 pat')
+			return False
+		if required_auth != 'pat':
+			return True
+		seen_tokens: set[str] = set()
+		for index, account in enumerate(accounts):
+			token = account.get('token')
+			if not isinstance(token, str) or not token.strip():
+				name = self.privacy_handler.get_safe_account_name(account, index)
+				logger.error('请在 production 的 ANYROUTER_ACCOUNTS 中为此账号配置有效的 token（PAT）', name)
+				return False
+			if token.strip() in seen_tokens:
+				logger.error('每个账号必须使用独立的 PAT，不能重复配置同一 token')
+				return False
+			seen_tokens.add(token.strip())
+		return True
 
 	def _load_accounts(self) -> list[dict[str, Any]]:
 		"""
@@ -413,15 +470,23 @@ class Application:
 				logger.error(f'"{safe_account_name}" 使用了不支持的 site "{site}"，已忽略')
 				continue
 
-			# AnyRouter 需要 cookies + api_user
+			# 新版 AnyRouter 的 PAT 或刷新 Cookie 可以从认证响应取得用户 ID。
 			if site == CheckinService.Config.Sites.ANYROUTER:
-				if 'cookies' not in account or 'api_user' not in account:
+				token = account.get('token', account.get('pat'))
+				cookies = CheckinService._parse_cookies(account.get('cookies', {}))
+				refresh = account.get('new_api_refresh', cookies.get('new_api_refresh'))
+				has_token = isinstance(token, str) and bool(token.strip())
+				has_refresh = isinstance(refresh, str) and bool(refresh.strip())
+				has_legacy = 'cookies' in account and 'api_user' in account
+				if not (has_token or has_refresh or has_legacy):
 					# 无效配置也会出现在公共日志中，因此账号名需要和正常日志保持同一套脱敏规则。
 					safe_account_name = self.privacy_handler.get_safe_account_name(
 						account_info=account,
 						account_index=i,
 					)
-					logger.error(f'"{safe_account_name}" 缺少必需字段 (cookies, api_user)，已忽略')
+					logger.error(
+						f'"{safe_account_name}" 缺少认证配置：token、new_api_refresh 或旧版 cookies + api_user，已忽略'
+					)
 					continue
 			else:
 				# AgentRouter 支持 github / password / session 三种方式
@@ -552,7 +617,7 @@ class Application:
 		"""
 		对账号列表进行去重
 
-		去重条件：name + cookies + api_user 完全一致
+		去重条件：原有账号标识和新版凭据完全一致。
 		"""
 		seen: set[str] = set()
 		unique_accounts: list[dict[str, Any]] = []
@@ -577,7 +642,7 @@ class Application:
 		"""
 		生成账号的唯一标识
 
-		基于 name + cookies + api_user 生成
+		基于原有配置和新版凭据的摘要生成，不把 PAT 加入明文标识。
 		"""
 		name = account.get('name', '')
 		cookies = account.get('cookies', '')
@@ -590,7 +655,12 @@ class Application:
 		if isinstance(cookies, dict):
 			cookies = json.dumps(cookies, sort_keys=True)
 
-		return f'{site}|{name}|{cookies}|{api_user}|{auth}|{github_session}'
+		key = f'{site}|{name}|{cookies}|{api_user}|{auth}|{github_session}'
+		credentials = {field: account[field] for field in ('token', 'pat', 'new_api_refresh') if field in account}
+		if credentials:
+			fingerprint = sha256(json.dumps(credentials, sort_keys=True).encode()).hexdigest()
+			key = f'{key}|{fingerprint}'
+		return key
 
 	def _print_account_config_guide(self):
 		"""打印账号配置指南"""
@@ -601,8 +671,8 @@ class Application:
 			'',
 			'📋 配置步骤：',
 			'1. 进入 GitHub 仓库设置页面',
-			'2. 点击 "Secrets and variables" > "Actions"',
-			'3. 点击 "New repository secret"',
+			'2. 点击 "Environments" > "production"',
+			'3. 点击 "Add environment secret"',
 			'4. 使用以下任一方式配置账号：',
 			'',
 			f'📝 方式一：使用 {CheckinService.Config.Env.ACCOUNTS_KEY}（数组格式）',
@@ -610,7 +680,7 @@ class Application:
 			'  {',
 			'    "name": "AnyRouter 账号",',
 			'    "site": "anyrouter",',
-			'    "cookies": "cookie1=value1; cookie2=value2",',
+			'    "token": "your_personal_access_token",',
 			'    "api_user": "your_api_user"',
 			'  },',
 			'  {',
@@ -642,7 +712,7 @@ class Application:
 			f'   例如：{CheckinService.Config.Env.ACCOUNT_PREFIX}ALICE',
 			'{',
 			'  "name": "Alice",',
-			'  "cookies": "cookie1=value1; cookie2=value2",',
+			'  "token": "your_personal_access_token",',
 			'  "api_user": "your_api_user"',
 			'}',
 			'',
@@ -650,6 +720,7 @@ class Application:
 			'- 两种方式可以同时使用，账号会自动合并',
 			'- name 字段为账号显示名称（可选）',
 			'- site 字段可选，默认 anyrouter',
+			'- AnyRouter v3 需要两个账号各自的 PAT，权限为 profile:read、wallet:read、wallet:write',
 			'- AgentRouter 的签到额度在登录时发放，需配置 github_session 或 username/password 才能自动触发',
 			'- 仅配置 session 时只能查询今日是否已签到，无法触发签到',
 		])  # fmt: skip

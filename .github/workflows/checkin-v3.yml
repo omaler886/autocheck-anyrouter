@@ -25,6 +25,9 @@ jobs:
       TZ: ${{ secrets.TZ }}
       TIMESTAMP_FORMAT: ${{ secrets.TIMESTAMP_FORMAT }}
       ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+      CHECKIN_SITE_FILTER: anyrouter
+      CHECKIN_EXPECTED_ACCOUNTS: '2'
+      CHECKIN_AUTH_REQUIRED: pat
       SHOW_SENSITIVE_INFO: ${{ secrets.SHOW_SENSITIVE_INFO }}
       DINGTALK_NOTIF_CONFIG: ${{ secrets.DINGTALK_NOTIF_CONFIG }}
       EMAIL_NOTIF_CONFIG: ${{ secrets.EMAIL_NOTIF_CONFIG }}
@@ -45,6 +48,21 @@ jobs:
       - name: ⚙️ 安装依赖
         run: mise run install
 
+      - name: 🔍 核验两个 PAT 账号配置
+        run: >-
+          mise exec -- python -c
+          "from application import Application; app = Application();
+          accounts = app._select_target_accounts(app._load_accounts());
+          raise SystemExit(0 if app._validate_run_configuration(accounts) else 1)"
+
+      - name: 📌 核验固定的上游签到处理
+        run: >-
+          mise exec -- python -c
+          "import hashlib; from pathlib import Path;
+          source = Path('src/core/vendor/newapi.py').read_bytes();
+          assert hashlib.sha256(source).hexdigest() == 'dfaef7088754e57405da161b22a5f5d98f00507e236f6a8c795bc267b6cdf366',
+          'millylee 3b4dfc6 固定源码校验失败'"
+
       - name: 🎭 配置 Playwright 环境
         uses: ./.github/actions/setup-playwright
         id: playwright-setup
@@ -61,6 +79,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y xvfb
 
       - name: 🛡️ 建立 hk3 SOCKS 隧道（AgentRouter 绕 WAF）
+        if: env.CHECKIN_SITE_FILTER != 'anyrouter'
         # Actions 的美国出口 IP 会被 AgentRouter 的阿里云 WAF 拦（只拿到 acw_tc，
         # 拿不到 acw_sc__v2）；hk3 香港 IP 直连 API 正常。这里通过专用 SSH key
         # （hk3 上限制了 permitopen，只能转发 agentrouter 两个域名）建立 SOCKS5 隧道。
@@ -106,10 +125,9 @@ jobs:
           fi
 
       - name: 🚀 执行签到任务
-        # AgentRouter 的阿里云 WAF 需要真实有头浏览器过挑战，用 Xvfb 提供虚拟显示；
-        # 配置了 AGENTROUTER_PROXY 时其 API 请求直接走 hk3 隧道，无需过挑战。
+        # 本任务只处理两个 AnyRouter PAT；JS WAF 仍通过 Playwright 获取 cookies。
         run: xvfb-run -a mise run checkin
 
       - name: 🧹 关闭 SSH 隧道
-        if: always()
+        if: always() && env.CHECKIN_SITE_FILTER != 'anyrouter'
         run: pkill -f 'ssh.*11080' || true

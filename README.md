@@ -3,6 +3,8 @@
 > 基于 Python 的 AnyRouter / AgentRouter 多账号自动签到工具，支持多种通知方式和智能隐私保护 </br>
 > 🩷 本项目基于 [anyrouter-check-in](https://github.com/millylee/anyrouter-check-in) 实现核心签到功能，特别感谢 [Milly](https://github.com/millylee) 的付出与开源精神！
 
+当前 `AnyRouter 自动签到 v3` 专门处理两个 AnyRouter 账号，每个账号使用独立的 Personal Access Token（PAT）。签到处理固定复用 [millylee/anyrouter-check-in@3b4dfc6](https://github.com/millylee/anyrouter-check-in/tree/3b4dfc6bbd701d3e23054c7aeae381215beab508) 的源码，并在运行前校验 SHA-256；旧 Release 尚未包含这次适配。来源与许可见 [UPSTREAM.md](src/core/vendor/UPSTREAM.md)。
+
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/rakuyoMo/autocheck-anyrouter)](https://github.com/rakuyoMo/autocheck-anyrouter/releases)
 [![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/rakuyoMo/autocheck-anyrouter/ci.yml?branch=main)](https://github.com/rakuyoMo/autocheck-anyrouter/actions)
 [![codecov](https://codecov.io/gh/rakuyoMo/autocheck-anyrouter/branch/main/graph/badge.svg)](https://codecov.io/gh/rakuyoMo/autocheck-anyrouter)
@@ -15,7 +17,8 @@
 
 ### 核心功能
 - [x] 单个/多账号自动签到
-- [x] 同时支持 AnyRouter（`/api/user/sign_in`）与 AgentRouter（登录触发签到）
+- [x] AnyRouter 使用 PAT 和 `/api/user/checkin`，AgentRouter 保留登录触发签到
+- [x] v3 保留每日三次定时与每六小时看门狗，两个 AnyRouter 账号全部成功才判定任务成功
 - [x] 多平台通知，并且支持通过 Stencil 模板自定义通知内容
 - [x] 隐私保护和账号信息脱敏
 - [x] 同时支持 Fork 定时运行、Composite Action 调用两种方式
@@ -38,9 +41,9 @@
   - 点击右上角 "Fork" 按钮
 
 2. **获取账号信息**
-   - 访问 [AnyRouter](https://anyrouter.top/register?aff=sL91) 并登录
-   - 打开开发者工具 (F12)
-   - 获取 `session` cookie 和 `New-Api-User` 请求头值
+   - 访问 [AnyRouter](https://anyrouter.top) 并登录，在账号设置中创建 Personal Access Token
+   - 两个账号各创建一个 PAT，至少授予 `profile:read`、`wallet:read`、`wallet:write`
+   - 可选记录控制台用户 ID，填入 `api_user` 后脚本会核对 PAT 的实际身份
    - AgentRouter：访问 [AgentRouter](https://agentrouter.org) 并登录，获取 GitHub 的 `user_session` cookie（推荐），或 AgentRouter 账号密码 / session cookie
 
 3. **配置环境变量**
@@ -50,11 +53,12 @@
 
 4. **启用 Actions**
   - 进入 `Actions` 选项卡
-  - 启用 Actions，工作流将每 6 小时自动运行一次
+  - 启用 `AnyRouter 自动签到 v3`，北京时间每天 08:17、12:23、20:47 自动运行
+  - `签到看门狗` 每六小时检查当天成功记录；08:00 后缺少成功记录会补跑 v3
 
 > ⚠️ 关于签到时间的特别说明：
-> - Github Action 可能会[出现延迟](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，所以本定时只能满足 “当天一定会签到”，无法精准控制签到时间。
-> - AnyRouter 主站的签到逻辑似乎是 “本次签到后 24 小时，可再次签到”，似乎并非 “0 点后可再次签到”。
+> - GitHub Actions 定时可能会[延迟](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，看门狗用于补跑；实际完成须以两个账号的签到结果为准。
+> - AnyRouter 先查询服务端当天状态；已签到直接成功，未签到最多提交一次，响应不明确时只查询确认。
 > - AgentRouter 的签到额度在登录时发放，脚本每次运行都会重新登录一次；如果当天已签到，会通过签到日志确认并直接返回成功。
 
 签到成功后将在 Summary 面板展示签到结果：
@@ -89,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 执行签到
-        uses: rakuyoMo/autocheck-anyrouter@v1
+        uses: omaler886/autocheck-anyrouter@codex/anyrouter-pat
         with:
           # 从环境变量加载账号信息
           accounts: ${{ secrets.ANYROUTER_ACCOUNTS }}
@@ -110,12 +114,26 @@ jobs:
 
 - `name`（可选）：账号显示名称
 - `site`（可选）：站点，`anyrouter`（默认）或 `agentrouter`
-- `api_user`：API 用户标识（AgentRouter 为控制台用户 ID）
-- `optional`（可选）：设为 `true` 时，该账号签到失败不会触发失败通知（适合只做状态监控的账号）
+- `api_user`：控制台用户 ID；AnyRouter PAT 模式可省略，配置后必须与资料接口返回的身份一致
+- `optional`（可选）：普通任务中失败不触发失败通知；v3 仍要求两个 AnyRouter 账号全部成功
 
 AnyRouter 字段：
 
-- `cookies`：登录后的 session cookie
+- `token`：Personal Access Token（PAT），v3 定时任务的必填字段；每个账号使用自己的 PAT
+- PAT 权限至少包含 `profile:read`（查询身份）、`wallet:read`（查询状态）、`wallet:write`（签到）
+- `cookies.new_api_refresh`：单次运行的兼容认证；刷新值会轮换，脚本不会回写 GitHub Secrets，不能用于 v3 定时
+- `cookies` + `api_user`：旧 session 配置仍可用于旧版接口的兼容场景，v3 不接受这种认证
+
+在仓库 `Settings → Environments → production` 中，将下面的数组写入 `ANYROUTER_ACCOUNTS`。用两个账号各自生成的 PAT 替换示例值；`api_user` 可省略，填写时应使用对应账号的真实用户 ID。v3 只筛选 AnyRouter 账号，因此已有 AgentRouter 配置可继续保留在数组中。
+
+```json
+[
+  {"name": "AnyRouter 账号1", "site": "anyrouter", "token": "第一个账号的 PAT", "api_user": "12345"},
+  {"name": "AnyRouter 账号2", "site": "anyrouter", "token": "第二个账号的 PAT", "api_user": "67890"}
+]
+```
+
+固定的完整上游提交为 `3b4dfc6bbd701d3e23054c7aeae381215beab508`。`src/core/vendor/newapi.py` 保持原始字节，SHA-256 为 `dfaef7088754e57405da161b22a5f5d98f00507e236f6a8c795bc267b6cdf366`；升级时需同步审查来源、许可、校验值和测试。
 
 AgentRouter 字段（`auth` 可选 `github` / `password` / `session`，默认自动推断）：
 
@@ -150,15 +168,13 @@ ssh -D 127.0.0.1:11080 -N -f user@your-vps
 [
   {
     "name": "账号1",
-    "cookies": {
-      "session": "..."
-    },
+    "site": "anyrouter",
+    "token": "第一个账号的 PAT",
     "api_user": "12345"
   },
   {
-    "cookies": {
-      "session": "..."
-    },
+    "site": "anyrouter",
+    "token": "第二个账号的 PAT",
     "api_user": "67890"
   }
 ]
@@ -213,23 +229,23 @@ AgentRouter 示例（可混合配置在同一个数组中）：
 
 ```bash
 # 每个账号使用独立的环境变量
-ANYROUTER_ACCOUNT_ALICE='{"name": "Alice", "cookies": {"session": "..."}, "api_user": "12345"}'
-ANYROUTER_ACCOUNT_BOB='{"name": "Bob", "cookies": {"session": "..."}, "api_user": "67890"}'
+ANYROUTER_ACCOUNT_ALICE='{"name": "Alice", "token": "第一个账号的 PAT", "api_user": "12345"}'
+ANYROUTER_ACCOUNT_BOB='{"name": "Bob", "token": "第二个账号的 PAT", "api_user": "67890"}'
 ```
 
 #### 字段覆盖功能
 
-如果 `ANYROUTER_ACCOUNTS` 中的账号有 `api_user` 字段，系统会自动查找后缀包含该 `api_user` 值的 `ANYROUTER_ACCOUNT_*` 环境变量，并用其中的字段覆盖原有配置。这样您可以只更新 `cookies` 而无需重复填写其他字段：
+如果 `ANYROUTER_ACCOUNTS` 中的账号有 `api_user` 字段，系统会自动查找后缀包含该 `api_user` 值的 `ANYROUTER_ACCOUNT_*` 环境变量，并用其中的字段覆盖原有配置。这样您可以只更新 `token` 而无需重复填写其他字段：
 
 ```bash
 # 在 `ANYROUTER_ACCOUNTS` 中配置完整的账号信息
-ANYROUTER_ACCOUNTS='[{"name": "Alice", "api_user": "12427", "cookies": { "session": "old_session" }}]'
+ANYROUTER_ACCOUNTS='[{"name": "Alice", "api_user": "12427", "token": "原 PAT"}]'
 
-# 使用 api_user 匹配，只包含 `cookies` 字段
+# 使用 api_user 匹配，只包含 `token` 字段
 # 以下格式都能匹配 `api_user="12427"` 的账号：
-ANYROUTER_ACCOUNT_12427='{"cookies": { "session": "new_session" }}'  # ✅
-ANYROUTER_ACCOUNT_12427_ALICE='{"cookies": { "session": "new_session" }}'  # ✅ 可添加可读后缀
-12427_ANYROUTER_ACCOUNT_ALICE='{"cookies": { "session": "new_session" }}'  # ❌ 必须以 `ANYROUTER_ACCOUNT_` 开头
+ANYROUTER_ACCOUNT_12427='{"token": "新 PAT"}'  # ✅
+ANYROUTER_ACCOUNT_12427_ALICE='{"token": "新 PAT"}'  # ✅ 可添加可读后缀
+12427_ANYROUTER_ACCOUNT_ALICE='{"token": "新 PAT"}'  # ❌ 必须以 `ANYROUTER_ACCOUNT_` 开头
 ```
 
 ### 通知配置

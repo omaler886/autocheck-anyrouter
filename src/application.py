@@ -313,17 +313,20 @@ class Application:
 		if required_auth != 'pat':
 			return True
 		seen_tokens: set[str] = set()
+		has_invalid_token = False
 		for index, account in enumerate(accounts):
 			token = account.get('token')
 			if not isinstance(token, str) or not token.strip():
 				name = self.privacy_handler.get_safe_account_name(account, index)
 				logger.error('请在 production 的 ANYROUTER_ACCOUNTS 中为此账号配置有效的 token（PAT）', name)
-				return False
+				has_invalid_token = True
+				continue
 			if token.strip() in seen_tokens:
 				logger.error('每个账号必须使用独立的 PAT，不能重复配置同一 token')
-				return False
+				has_invalid_token = True
+				continue
 			seen_tokens.add(token.strip())
-		return True
+		return not has_invalid_token
 
 	def _load_accounts(self) -> list[dict[str, Any]]:
 		"""

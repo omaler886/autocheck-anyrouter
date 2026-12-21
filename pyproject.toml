@@ -36,6 +36,8 @@ dev = [
 [tool.ruff]
 line-length = 120
 fix = true
+# 固定的第三方源码保留上游字节，由专门测试和 workflow 校验哈希。
+extend-exclude = ["src/core/vendor"]
 
 [tool.ruff.lint]
 select = ["ASYNC", "E", "F", "FAST", "I", "PLE"]

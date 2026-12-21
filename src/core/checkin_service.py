@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import re
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
@@ -10,6 +12,13 @@ import httpx
 from playwright.async_api import async_playwright
 
 from core.privacy_handler import PrivacyHandler
+from core.vendor.newapi import (
+	NEW_API_AUTH_REFRESH_PATH,
+	NEW_API_REFRESH_COOKIE_NAME,
+	CheckinResult,
+	exchange_refresh_cookie,
+	execute_new_api_checkin,
+)
 from tools.logger import logger
 
 
@@ -74,6 +83,7 @@ class CheckinService:
 			API_BASE = f'{BASE}/api'
 			USER_INFO = f'{API_BASE}/user/self'
 			CHECKIN = f'{API_BASE}/user/sign_in'
+			NEW_API_CHECKIN = f'{API_BASE}/user/checkin'
 			CONSOLE = f'{BASE}/console'
 
 		class AgentRouter:
@@ -215,9 +225,14 @@ class CheckinService:
 		account_name: str,
 		privacy_handler: PrivacyHandler,
 	) -> tuple[bool, dict[str, Any] | None]:
-		"""AnyRouter 签到流程（session + WAF cookies + /api/user/sign_in）"""
+		"""按凭据选择 New API 签到，或保持原有 session 签到流程。"""
 		# 解析账号配置
 		cookies_data = account_info.get('cookies', {})
+		if any(key in account_info for key in ('token', 'pat', NEW_API_REFRESH_COOKIE_NAME)) or (
+			NEW_API_REFRESH_COOKIE_NAME in self._parse_cookies(cookies_data)
+		):
+			return await self._check_in_anyrouter_new_api(account_info, account_name, privacy_handler)
+
 		api_user = account_info.get('api_user', '')
 
 		# 未找到 API 用户标识符
@@ -329,6 +344,187 @@ class CheckinService:
 					exc_info=True,
 				)
 				return False, None
+
+	async def _check_in_anyrouter_new_api(
+		self,
+		account_info: dict[str, Any],
+		account_name: str,
+		privacy_handler: PrivacyHandler,
+	) -> tuple[bool, dict[str, Any]]:
+		"""用账号凭据和日志名称获取 WAF；在线程执行 API 并返回安全结果。"""
+		try:
+			token, refresh_cookie = self._resolve_new_api_credentials(account_info)
+		except ValueError as error:
+			return self._fail_new_api_checkin(str(error))
+
+		try:
+			waf_cookies = await self._get_waf_cookies_with_playwright(account_name)
+		except Exception as error:
+			return self._fail_new_api_checkin(f'无法获取 WAF cookies ({type(error).__name__})')
+		if not waf_cookies or any(not waf_cookies.get(name) for name in self.Config.WAF.COOKIE_NAMES):
+			return self._fail_new_api_checkin('无法获取 WAF cookies，未发送 New API 请求')
+
+		# 同一个线程拥有同步客户端，避免上游 HTTPX 调用阻塞事件循环。
+		success, user_info = await asyncio.to_thread(
+			self._run_anyrouter_new_api,
+			token,
+			refresh_cookie,
+			{name: waf_cookies[name] for name in self.Config.WAF.COOKIE_NAMES},
+			account_info.get('api_user'),
+			privacy_handler,
+		)
+		if success:
+			logger.info(user_info['display'], account_name)
+			logger.success(user_info['checkin_message'], account_name)
+		else:
+			logger.error(user_info['checkin_error'], account_name)
+		return success, user_info
+
+	@staticmethod
+	def _resolve_new_api_credentials(account_info: dict[str, Any]) -> tuple[str | None, str | None]:
+		"""从 account_info 优先选 PAT；返回 (PAT, refresh)，非法值抛出安全错误。"""
+		has_pat = 'token' in account_info or 'pat' in account_info
+		if has_pat:
+			credential = account_info.get('token') if 'token' in account_info else account_info.get('pat')
+		else:
+			credential = account_info.get(NEW_API_REFRESH_COOKIE_NAME)
+			if NEW_API_REFRESH_COOKIE_NAME not in account_info:
+				credential = CheckinService._parse_cookies(account_info.get('cookies', {})).get(
+					NEW_API_REFRESH_COOKIE_NAME
+				)
+		normalized = credential.strip() if isinstance(credential, str) else ''
+		if not normalized or any(ord(character) < 33 or ord(character) > 126 for character in normalized):
+			label = 'PAT' if has_pat else NEW_API_REFRESH_COOKIE_NAME
+			raise ValueError(f'{label} 配置无效，未发送 New API 请求')
+		if not has_pat and any(character in normalized for character in ';,"\\'):
+			raise ValueError('new_api_refresh 配置无效，未发送 New API 请求')
+		return (normalized, None) if has_pat else (None, normalized)
+
+	def _run_anyrouter_new_api(
+		self,
+		token: str | None,
+		refresh_cookie: str | None,
+		waf_cookies: dict[str, str],
+		expected_api_user: Any,
+		privacy_handler: PrivacyHandler,
+	) -> tuple[bool, dict[str, Any]]:
+		"""在线程用凭据、WAF 和预期 ID 创建客户端；返回签到及余额的安全结果。"""
+		headers = {
+			'User-Agent': ' '.join(self.Config.Browser.USER_AGENT_PARTS),
+			'Origin': self.Config.URLs.BASE,
+			'Referer': self.Config.URLs.CONSOLE,
+			'Accept': 'application/json',
+		}
+		try:
+			with httpx.Client(http2=True, timeout=30.0, follow_redirects=False, headers=headers) as client:
+				client.cookies.update(waf_cookies)
+				refresh_error = '未配置有效的 PAT 或 new_api_refresh'
+				if not token and refresh_cookie:
+					client.cookies.set(
+						NEW_API_REFRESH_COOKIE_NAME,
+						refresh_cookie,
+						domain=urlparse(self.Config.URLs.BASE).hostname or '',
+						path=NEW_API_AUTH_REFRESH_PATH,
+					)
+					token, refresh_error = exchange_refresh_cookie(client, self.Config.URLs.BASE)
+					# 仅本次交换兼容 refresh；不持久化轮换值，也不把 session 带入 PAT 请求。
+					client.cookies.clear()
+					client.cookies.update(waf_cookies)
+				if not token:
+					return self._fail_new_api_checkin(f'刷新会话失败。{refresh_error}')
+				client.headers['Authorization'] = f'Bearer {token}'
+				return self._execute_anyrouter_new_api(client, expected_api_user, privacy_handler)
+		except Exception as error:
+			# HTTP 异常可能包含凭据或响应正文，只报告类型。
+			return self._fail_new_api_checkin(f'New API 请求失败 ({type(error).__name__})')
+
+	def _execute_anyrouter_new_api(
+		self,
+		client: httpx.Client,
+		expected_api_user: Any,
+		privacy_handler: PrivacyHandler,
+	) -> tuple[bool, dict[str, Any]]:
+		"""用 client 验证预期 ID、调用上游及重读余额；返回 (签到成功, 安全资料)。"""
+		user_info = self._get_new_api_user_info(client, expected_api_user, privacy_handler)
+		if not user_info['success']:
+			return self._fail_new_api_checkin(f'账户资料验证失败，未发送签到请求。{user_info["error"]}', user_info)
+
+		try:
+			# 上游会补充 Accept，规范大小写避免与 HTTPX 的小写键合并为重复头。
+			headers = {name: client.headers[name] for name in ('Authorization', 'User-Agent', 'Origin', 'Referer')}
+			result = execute_new_api_checkin(client, self.Config.URLs.NEW_API_CHECKIN, headers)
+		except Exception as error:
+			return self._fail_new_api_checkin(f'New API 签到失败 ({type(error).__name__})', user_info)
+		if result.state in ('awarded', 'confirmed'):
+			user_info = self._get_new_api_user_info(client, user_info['api_user'], privacy_handler)
+			if not user_info['success']:
+				return self._fail_new_api_checkin(f'签到已确认，但获取最新余额失败。{user_info["error"]}', user_info)
+		return self._attach_new_api_checkin_result(user_info, result)
+
+	def _get_new_api_user_info(
+		self,
+		client: httpx.Client,
+		expected_api_user: Any,
+		privacy_handler: PrivacyHandler,
+	) -> dict[str, Any]:
+		"""用 client 校验资料及预期 ID；返回兼容的安全余额或固定错误，不返回正文。"""
+		try:
+			response = client.get(self.Config.URLs.USER_INFO)
+		except httpx.RequestError as error:
+			return {'success': False, 'error': f'获取用户信息失败 ({type(error).__name__})'}
+		if response.status_code != 200:
+			return {'success': False, 'error': f'获取用户信息失败：HTTP {response.status_code}'}
+		mime = response.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+		if mime != 'application/json' and not mime.endswith('+json'):
+			return {'success': False, 'error': '获取用户信息失败：响应不是 JSON'}
+		try:
+			payload = response.json()
+		except ValueError:
+			return {'success': False, 'error': '获取用户信息失败：无效的 JSON 响应'}
+		if not isinstance(payload, dict) or payload.get('success') is not True:
+			return {'success': False, 'error': '获取用户信息失败：资料接口未返回成功结果'}
+		profile = payload.get('data')
+		if not isinstance(profile, dict):
+			return {'success': False, 'error': '获取用户信息失败：无效的账户资料'}
+		user_id = profile.get('id')
+		quota = profile.get('quota')
+		used_quota = profile.get('used_quota', 0)
+		if type(user_id) is not int or user_id <= 0:
+			return {'success': False, 'error': '获取用户信息失败：缺少有效的用户 ID'}
+		if type(quota) is not int or quota < 0 or type(used_quota) is not int or used_quota < 0:
+			return {'success': False, 'error': '获取用户信息失败：无效的账户额度'}
+		if expected_api_user not in (None, '') and str(user_id) != str(expected_api_user).strip():
+			return {'success': False, 'error': '账户资料 ID 与配置的 api_user 不匹配'}
+		quota = round(quota / 500000, 2)
+		used_quota = round(used_quota / 500000, 2)
+		return {
+			'success': True,
+			'api_user': str(user_id),
+			'quota': quota,
+			'used_quota': used_quota,
+			'display': privacy_handler.get_safe_balance_display(quota=quota, used=used_quota),
+		}
+
+	@staticmethod
+	def _attach_new_api_checkin_result(user_info: dict[str, Any], result: CheckinResult) -> tuple[bool, dict[str, Any]]:
+		"""把上游 result 的安全字段加入白名单 user_info；返回原有二元结果。"""
+		user_info.update(checkin_state=result.state, checkin_message=result.message)
+		if result.state == 'awarded':
+			# 固定上游 SHA 的奖励摘要只含已验证的 ISO 日期和非负整数。
+			award = re.fullmatch(r'(\d{4}-\d{2}-\d{2}) 签到成功，获得 (\d+) 额度', result.message)
+			if award is None:
+				return CheckinService._fail_new_api_checkin('上游返回了无法识别的奖励摘要', user_info)
+			user_info.update(checkin_date=award.group(1), quota_awarded=int(award.group(2)))
+		if not result.success:
+			user_info['checkin_error'] = result.message
+		return result.success, user_info
+
+	@staticmethod
+	def _fail_new_api_checkin(message: str, user_info: dict[str, Any] | None = None) -> tuple[bool, dict[str, Any]]:
+		"""用固定 message 保留可用 user_info；返回带 checkin_error 的失败结果。"""
+		if user_info is None:
+			user_info = {'success': False, 'error': message}
+		return CheckinService._attach_new_api_checkin_result(user_info, CheckinResult('failed', message))
 
 	async def _check_in_agentrouter(
 		self,
@@ -896,7 +1092,7 @@ class CheckinService:
 				for _ in range(10):
 					cookies = await context.cookies()
 					waf_cookies = {
-						cookie['name']: cookie['value']
+						cookie.get('name', ''): cookie.get('value', '')
 						for cookie in cookies
 						if cookie.get('name') in self.Config.WAF.COOKIE_NAMES and cookie.get('value')
 					}

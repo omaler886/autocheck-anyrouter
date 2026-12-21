@@ -41,7 +41,7 @@
   - 点击右上角 "Fork" 按钮
 
 2. **获取账号信息**
-   - 访问 [AnyRouter](https://anyrouter.top) 并登录，在账号设置中创建 Personal Access Token
+   - 访问 [AnyRouter 安全与访问](https://anyrouter.top/security) 并登录，在「访问令牌」中创建 Personal Access Token
    - 两个账号各创建一个 PAT，至少授予 `profile:read`、`wallet:read`、`wallet:write`
    - 可选记录控制台用户 ID，填入 `api_user` 后脚本会核对 PAT 的实际身份
    - AgentRouter：访问 [AgentRouter](https://agentrouter.org) 并登录，获取 GitHub 的 `user_session` cookie（推荐），或 AgentRouter 账号密码 / session cookie
@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 执行签到
-        uses: omaler886/autocheck-anyrouter@codex/anyrouter-pat
+        uses: omaler886/autocheck-anyrouter@main
         with:
           # 从环境变量加载账号信息
           accounts: ${{ secrets.ANYROUTER_ACCOUNTS }}
